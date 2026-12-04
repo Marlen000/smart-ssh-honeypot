@@ -1,0 +1,2 @@
+# m h dom mon dow user command
+0 3 * * * root /opt/backup/db_backup.sh >> /var/log/db_backup.log 2>&1

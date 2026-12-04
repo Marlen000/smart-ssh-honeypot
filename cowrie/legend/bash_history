@@ -1,0 +1,7 @@
+cd /opt/backup
+./db_backup.sh
+ls -la /var/backups/postgres
+psql -h 10.20.4.21 -U backup_ro billing -c '\dt'
+aws s3 ls s3://corp-db-backups-eu/db-backup-02/
+df -h
+systemctl status postgresql

@@ -1,0 +1,5 @@
+127.0.0.1 localhost
+127.0.1.1 db-backup-02
+10.20.4.21 db-master-01
+10.20.4.22 db-replica-01
+10.20.4.5  bastion-01

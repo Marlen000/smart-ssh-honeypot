@@ -1,0 +1,15 @@
+# user:uid:password   ("!" = deny, "*" = any). Most popular brute-force passwords are denied
+# so the login looks realistic; everything else is accepted.
+root:x:!root
+root:x:!123456
+root:x:!password
+root:x:!admin
+root:x:*
+admin:x:!admin
+admin:x:*
+ubuntu:x:*
+postgres:x:*
+backup:x:*
+oracle:x:*
+test:x:*
+user:x:*

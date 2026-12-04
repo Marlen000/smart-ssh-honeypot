@@ -1,0 +1,5 @@
+2026-12-03 03:00:01 start backup billing
+2026-12-03 03:04:12 billing_2026-12-03.dump 2.1G OK
+2026-12-03 03:09:40 crm_2026-12-03.dump 840M OK
+2026-12-03 03:11:02 analytics_2026-12-03.dump 3.4G OK
+2026-12-03 03:14:55 s3 sync done
