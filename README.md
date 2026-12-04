@@ -19,6 +19,11 @@ docker compose up -d --build  # первый запуск ~10–15 мин (сб�
 ```
 
 * Дашборд: http://localhost:8501 (на VPS: `ssh -L 8501:127.0.0.1:8501 -p 22222 user@vps`)
+* **Дашборд без базы и Docker:** `pip install -r requirements-app.txt` и `streamlit run dashboard/app.py`.
+  Если PostgreSQL недоступен, дашборд за ~3 с переходит в офлайн-режим: берёт снимок
+  `data/sessions_anonymized.parquet` + `data/dashboard_snapshot/`, а если его нет — сам строит демо-таблицы
+  из синтетических логов (около минуты при первом запуске, дальше из кэша). Снимок реальной базы перед
+  удалением сервера: `python -m dashboard.offline --from-db`. Принудительно офлайн: `DASHBOARD_OFFLINE=1`.
 * Ловушка: `ssh root@localhost -p 2222` (любой пароль, кроме самых популярных)
 * Через ~2–3 мин после старта `ml` построит кластеры и A/B-статистику (`docker compose logs -f ml`).
 

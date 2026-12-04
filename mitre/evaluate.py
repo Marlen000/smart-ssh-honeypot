@@ -41,7 +41,29 @@ def evaluate(conn=None, labels_path=None) -> dict:
     path = labels_path or DATA_DIR / "labels" / "manual_labels.csv"
     manual = pd.read_csv(path)
     auto = read_df(conn, "SELECT session, technique_id FROM attack_labels WHERE session = ANY(%s)", (list(manual.session),))
-    auto_sets = auto.groupby("session")["technique_id"].apply(set).to_dict()
+    res = compute_metrics(manual, auto)
+    per_tech = res["per_technique"]
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    (REPORTS_DIR / "attack_eval.json").write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
+    pd.DataFrame(per_tech).to_csv(REPORTS_DIR / "attack_eval_per_technique.csv", index=False)
+
+    run_id = uuid.uuid4().hex[:8]
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM label_eval")
+        cur.executemany("INSERT INTO label_eval(run_id, metric, value) VALUES (%s,%s,%s)",
+                        [(run_id, k, v) for k, v in res.items() if isinstance(v, float)])
+    conn.commit()
+    log.info("kappa=%.3f (pooled %.3f)  P=%.3f R=%.3f F1=%.3f (micro)", res["kappa_macro"], res["kappa_pooled"],
+             res["precision_micro"], res["recall_micro"], res["f1_micro"])
+    if own:
+        conn.close()
+    return res
+
+
+def compute_metrics(manual: pd.DataFrame, auto: pd.DataFrame) -> dict:
+    """Kappa between annotators and precision/recall of auto labels (no DB access).
+    manual: session, annotator_1, annotator_2[, gold]; auto: session, technique_id."""
+    auto_sets = auto.groupby("session")["technique_id"].apply(set).to_dict() if len(auto) else {}
 
     a1 = [_split(x) for x in manual.annotator_1]
     a2 = [_split(x) for x in manual.annotator_2]
@@ -73,20 +95,6 @@ def evaluate(conn=None, labels_path=None) -> dict:
         "precision_macro": float(macro[0]), "recall_macro": float(macro[1]), "f1_macro": float(macro[2]),
         "per_technique": per_tech,
     }
-    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    (REPORTS_DIR / "attack_eval.json").write_text(json.dumps(res, indent=2, ensure_ascii=False), encoding="utf-8")
-    pd.DataFrame(per_tech).to_csv(REPORTS_DIR / "attack_eval_per_technique.csv", index=False)
-
-    run_id = uuid.uuid4().hex[:8]
-    with conn.cursor() as cur:
-        cur.execute("DELETE FROM label_eval")
-        cur.executemany("INSERT INTO label_eval(run_id, metric, value) VALUES (%s,%s,%s)",
-                        [(run_id, k, v) for k, v in res.items() if isinstance(v, float)])
-    conn.commit()
-    log.info("kappa=%.3f (pooled %.3f)  P=%.3f R=%.3f F1=%.3f (micro)", res["kappa_macro"], res["kappa_pooled"],
-             res["precision_micro"], res["recall_micro"], res["f1_micro"])
-    if own:
-        conn.close()
     return res
 
 

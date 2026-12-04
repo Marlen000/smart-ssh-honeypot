@@ -9,5 +9,6 @@ COPY pipeline/ pipeline/
 COPY dashboard/ dashboard/
 COPY llm_responder/ llm_responder/
 COPY mitre/ mitre/
+COPY ml/ ml/
 COPY scripts/ scripts/
 COPY tests/ tests/

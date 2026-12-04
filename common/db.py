@@ -11,11 +11,11 @@ from common.config import ROOT, database_url
 INIT_SQL = ROOT / "db" / "init.sql"
 
 
-def connect(retries: int = 30, delay: float = 2.0) -> psycopg.Connection:
+def connect(retries: int = 30, delay: float = 2.0, timeout: int = 10) -> psycopg.Connection:
     last: Exception | None = None
     for _ in range(retries):
         try:
-            return psycopg.connect(database_url(), autocommit=False)
+            return psycopg.connect(database_url(), autocommit=False, connect_timeout=timeout)
         except psycopg.OperationalError as exc:  # DB still starting
             last = exc
             time.sleep(delay)

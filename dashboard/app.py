@@ -2,7 +2,11 @@
 row 1: attack sources map · top logins/passwords · sessions per day
 row 2: UMAP cluster map · ATT&CK technique heatmap
 row 3: A/B test results (LLM module effect)
-IPs are never displayed (only countries / anonymized ids)."""
+IPs are never displayed (only countries / anonymized ids).
+
+If PostgreSQL is unreachable (or DASHBOARD_OFFLINE=1), the same SQL runs through DuckDB on a local
+snapshot (data/sessions_anonymized.parquet + data/dashboard_snapshot/) or on demo tables built on the fly,
+so `streamlit run dashboard/app.py` works without any database."""
 from __future__ import annotations
 
 import os
@@ -22,14 +26,48 @@ from mitre.rules import TECHNIQUES  # noqa: E402
 st.set_page_config(page_title="SSH Honeypot · db-backup-02", page_icon="🛡️", layout="wide")
 
 
-@st.cache_resource
-def get_conn():
-    return connect(retries=10)
+def _port_open_or_raise(timeout: float = 1.5) -> None:
+    """Fast TCP check so a missing DB switches to offline mode in ~1 s instead of driver timeouts."""
+    import socket
+
+    from psycopg.conninfo import conninfo_to_dict
+
+    from common.config import database_url
+
+    info = conninfo_to_dict(database_url())
+    host, port = info.get("host") or "localhost", int(info.get("port") or 5432)
+    with socket.create_connection((host, port), timeout=timeout):
+        pass
+
+
+@st.cache_resource(show_spinner="Подключение к данным…")
+def get_source() -> dict:
+    """PostgreSQL if reachable, otherwise an in-memory DuckDB over the offline snapshot."""
+    if os.environ.get("DASHBOARD_OFFLINE", "").lower() not in ("1", "true", "yes"):
+        try:
+            _port_open_or_raise()
+            return {"kind": "pg", "conn": connect(retries=int(os.environ.get("DASHBOARD_DB_RETRIES", "2")), delay=1, timeout=3)}
+        except Exception as exc:  # DB not running -> offline mode
+            reason = str(exc).splitlines()[0][:160]
+    else:
+        reason = "DASHBOARD_OFFLINE=1"
+    import duckdb
+
+    from dashboard.offline import load_tables
+
+    tables, label = load_tables()
+    con = duckdb.connect()
+    for name, df in tables.items():
+        con.register(name, df)
+    return {"kind": "offline", "conn": con, "label": label, "reason": reason}
 
 
 @st.cache_data(ttl=60)
 def q(sql: str) -> pd.DataFrame:
-    conn = get_conn()
+    src = get_source()
+    if src["kind"] == "offline":
+        return src["conn"].execute(sql).df()
+    conn = src["conn"]
     try:
         df = read_df(conn, sql)
         conn.commit()
@@ -48,6 +86,9 @@ def safe(sql: str) -> pd.DataFrame:
 
 
 st.title("🛡️ Умный SSH-honeypot · db-backup-02")
+_src = get_source()
+if _src["kind"] == "offline":
+    st.info(f"Офлайн-режим: PostgreSQL недоступен ({_src['reason']}). Источник данных: {_src['label']}.", icon="💾")
 
 kpi = safe("""SELECT count(*) AS sessions, count(*) FILTER (WHERE login_success) AS logins,
                      count(DISTINCT src_ip_anon) AS sources, count(DISTINCT country) AS countries,
