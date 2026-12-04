@@ -1,0 +1,17 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+# сырые логи, реальные IP, образцы малвари — не публикуются
+data/*
+!data/.gitkeep
+!data/labels/
+data/labels/*
+!data/labels/README.md
+reports/*
+!reports/.gitkeep
+*.mmdb
+# исходное ТЗ (PDF) не публикуется
+tz/

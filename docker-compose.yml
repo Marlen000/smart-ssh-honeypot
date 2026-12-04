@@ -1,0 +1,234 @@
+# Smart SSH honeypot — full stack. `cp .env.example .env && docker compose up -d --build`
+name: ssh-honeypot
+
+x-app-env: &app-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB:-honeypot}
+  POSTGRES_USER: ${POSTGRES_USER:-honeypot}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-honeypot}
+  DATA_DIR: /app/data
+  REPORTS_DIR: /app/reports
+  AB_SALT: ${AB_SALT:-honeypot-ab-v1}
+  ANON_SALT: ${ANON_SALT:-change_me_anon_salt}
+  TZ: UTC
+
+services:
+  # ------------------------------------------------------------------ storage
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-honeypot}
+      POSTGRES_USER: ${POSTGRES_USER:-honeypot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-honeypot}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [backend]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 20
+    networks: [backend]
+
+  # ------------------------------------------------------------------ honeypot (student A)
+  cowrie:
+    build: ./cowrie
+    restart: unless-stopped
+    ports:
+      - "${HONEYPOT_PORT:-2222}:2222"
+    environment:
+      LLM_RESPONDER_URL: http://llm-responder:8000
+      AB_SALT: ${AB_SALT:-honeypot-ab-v1}
+      AB_ENABLED: ${AB_ENABLED:-true}
+    volumes:
+      - cowrie-var:/cowrie/cowrie-git/var
+    networks:
+      honeynet:
+        ipv4_address: 172.30.0.10
+    mem_limit: 512m
+    pids_limit: 256
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  egress-guard:
+    build:
+      context: .
+      dockerfile: docker/egress.Dockerfile
+    restart: unless-stopped
+    network_mode: "service:cowrie"
+    cap_add: [NET_ADMIN, NET_RAW]
+    environment:
+      HONEYNET_SUBNET: 172.30.0.0/24
+    depends_on: [cowrie]
+
+  # ------------------------------------------------------------------ LLM (student B)
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes: [ollama:/root/.ollama]
+    environment:
+      OLLAMA_KEEP_ALIVE: 24h
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      retries: 30
+    networks: [backend]
+
+  ollama-init:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_HOST: ollama:11434
+    entrypoint: ["/bin/sh", "-c", "ollama pull ${OLLAMA_MODEL:-qwen2.5:0.5b}"]
+    volumes: [ollama:/root/.ollama]
+    depends_on:
+      ollama: {condition: service_healthy}
+    networks: [backend]
+    restart: "no"
+
+  llm-responder:
+    build: &app-build
+      context: .
+      dockerfile: docker/app.Dockerfile
+    image: ssh-honeypot-app:latest
+    restart: unless-stopped
+    command: ["uvicorn", "llm_responder.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+    environment:
+      <<: *app-env
+      REDIS_URL: redis://redis:6379/0
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:0.5b}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-opus-5-5}
+      LLM_TIMEOUT_SEC: ${LLM_TIMEOUT_SEC:-1.8}
+      LLM_CACHE_TTL_SEC: ${LLM_CACHE_TTL_SEC:-86400}
+      COWRIE_HOSTNAME: ${COWRIE_HOSTNAME:-db-backup-02}
+    depends_on:
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/health',timeout=3)"]
+      interval: 15s
+      retries: 10
+    networks:
+      honeynet:
+        ipv4_address: 172.30.0.20
+      backend: {}
+
+  # ------------------------------------------------------------------ data pipeline (student A)
+  mock-data:
+    image: ssh-honeypot-app:latest
+    build: *app-build
+    command: ["python", "scripts/generate_mock_cowrie.py", "--if-enabled"]
+    environment:
+      <<: *app-env
+      MOCK_DATA: ${MOCK_DATA:-true}
+    volumes: ["./data:/app/data"]
+    restart: "no"
+    networks: [backend]
+
+  parser:
+    image: ssh-honeypot-app:latest
+    build: *app-build
+    restart: unless-stopped
+    command: ["python", "-m", "pipeline.parser", "--loop"]
+    environment:
+      <<: *app-env
+      PARSER_INTERVAL_SEC: ${PARSER_INTERVAL_SEC:-300}
+      COWRIE_LOG_GLOBS: /cowrie-var/log/cowrie/cowrie.json*,/app/data/mock/cowrie.json*
+      COWRIE_DOWNLOADS_DIR: /cowrie-var/lib/cowrie/downloads
+      QUARANTINE_ZIP_PASSWORD: ${QUARANTINE_ZIP_PASSWORD:-infected}
+      GEOIP_DB_PATH: ${GEOIP_DB_PATH:-/app/data/geoip/GeoLite2-City.mmdb}
+    volumes:
+      - cowrie-var:/cowrie-var
+      - ./data:/app/data
+    depends_on:
+      postgres: {condition: service_healthy}
+      mock-data: {condition: service_completed_successfully}
+    networks: [backend]
+
+  watchdog:
+    image: ssh-honeypot-app:latest
+    build: *app-build
+    restart: unless-stopped
+    command: ["python", "-m", "pipeline.watchdog"]
+    environment:
+      <<: *app-env
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      WATCHDOG_STALE_HOURS: ${WATCHDOG_STALE_HOURS:-6}
+      WATCHDOG_INTERVAL_SEC: ${WATCHDOG_INTERVAL_SEC:-600}
+      WATCHDOG_LOG_GLOB: /cowrie-var/log/cowrie/cowrie.json*
+      COWRIE_HOST: 172.30.0.10
+      COWRIE_PORT: "2222"
+      COWRIE_HOSTNAME: ${COWRIE_HOSTNAME:-db-backup-02}
+    volumes:
+      - cowrie-var:/cowrie-var:ro
+    networks: [honeynet, backend]
+
+  # ------------------------------------------------------------------ ML (student B)
+  ml:
+    build:
+      context: .
+      dockerfile: docker/ml.Dockerfile
+    restart: unless-stopped
+    command: ["python", "-m", "ml.runner"]
+    environment:
+      <<: *app-env
+      LLM_RESPONDER_URL: http://llm-responder:8000
+      LLM_LABELING: ${LLM_LABELING:-true}
+      ML_INTERVAL_HOURS: ${ML_INTERVAL_HOURS:-6}
+      ML_MIN_SESSIONS: ${ML_MIN_SESSIONS:-50}
+      SENTENCE_MODEL: ${SENTENCE_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
+    volumes:
+      - ./data:/app/data
+      - ./reports:/app/reports
+      - hf-cache:/cache/hf
+    depends_on:
+      postgres: {condition: service_healthy}
+      parser: {condition: service_started}
+    networks: [backend]
+
+  # ------------------------------------------------------------------ dashboard (student A)
+  dashboard:
+    image: ssh-honeypot-app:latest
+    build: *app-build
+    restart: unless-stopped
+    command: ["streamlit", "run", "dashboard/app.py", "--server.port", "8501", "--server.address", "0.0.0.0", "--server.headless", "true", "--browser.gatherUsageStats", "false"]
+    environment:
+      <<: *app-env
+      LLM_RESPONDER_URL: http://llm-responder:8000
+    ports:
+      - "${DASHBOARD_BIND:-127.0.0.1}:8501:8501"
+    volumes:
+      - ./reports:/app/reports:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [backend]
+
+networks:
+  honeynet:
+    driver: bridge
+    ipam:
+      config: [{subnet: 172.30.0.0/24}]
+  backend:
+    driver: bridge
+
+volumes:
+  pgdata:
+  redisdata:
+  cowrie-var:
+  ollama:
+  hf-cache:
